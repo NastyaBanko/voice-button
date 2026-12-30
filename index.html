@@ -77,7 +77,6 @@ input[type=range]{display:block;width:100%;height:44px;margin:0;accent-color:var
 <script>
 const $ = id => document.getElementById(id);
 const PLAY = '<svg viewBox="0 0 24 24"><path d="M7 4l14 8-14 8z"/></svg>';
-const STOP = '<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>';
 const audio = new Audio();
 let recorder, stream, chunks, started, timer, duration = 0, hasSound = false, keep = false, busy = false;
 
@@ -171,27 +170,31 @@ async function persist() {
 
 function reset() {
   $('play').innerHTML = PLAY;
-  $('play').setAttribute('aria-label', 'Слушать');
   $('ring').style.setProperty('--p', 0);
 }
+let frame;
 function tick() {
   if (audio.paused) return;
   $('ring').style.setProperty('--p', Math.min(1, audio.currentTime / duration));
-  requestAnimationFrame(tick);
+  frame = requestAnimationFrame(tick);
 }
+// Каждое нажатие обрывает прошлый запуск и начинает звук сначала
 $('play').onclick = async () => {
-  if (!audio.paused) { audio.pause(); audio.currentTime = 0; return; }
+  cancelAnimationFrame(frame);
+  audio.pause();
+  audio.currentTime = 0;
+  $('message').textContent = '';
   try {
-    audio.currentTime = 0;
     await audio.play();
-    $('play').innerHTML = STOP;
-    $('play').setAttribute('aria-label', 'Остановить');
+    cancelAnimationFrame(frame);
     tick();
-  } catch {
-    $('message').textContent = 'Не получилось воспроизвести. Запишите ещё раз.';
+  } catch (e) {
+    // AbortError означает, что этот запуск прервало следующее нажатие
+    if (e.name !== 'AbortError') $('message').textContent = 'Не получилось воспроизвести. Запишите ещё раз.';
   }
 };
-audio.onpause = audio.onended = reset;
+audio.onended = reset;
+audio.onpause = () => audio.paused && reset();
 
 $('record').onclick = $('again').onclick = record;
 $('save').onclick = () => stop(true);
