@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Голосовая кнопка</title>
+<meta name="claude:search" content="Простой диктофон для телефона: записать голос, сохранить и слушать по нажатию большой круглой кнопки. Voice recorder, голосовая открытка, звуковая кнопка.">
+<style>
+:root{--bg:#eef0fb;--ink:#1c1b3a;--mute:#62628a;--main:#4b3fe4;--rec:#d92d4a;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#14132b;--ink:#f1f0ff;--mute:#a9a8cf;--main:#6c60ff;--rec:#f0506b;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#14132b;--ink:#f1f0ff;--mute:#a9a8cf;--main:#6c60ff;--rec:#f0506b;color-scheme:dark}
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:18px/1.4 system-ui,sans-serif;user-select:none;-webkit-user-select:none}
+main{height:100%;max-width:480px;margin:auto;display:flex;flex-direction:column;align-items:center;padding:24px;text-align:center}
+.center{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:20px}
+p{margin:0;color:var(--mute);min-height:1.4em}
+button{font:inherit;font-weight:600;border:0;cursor:pointer;touch-action:manipulation}
+button:focus-visible{outline:4px solid var(--ink);outline-offset:4px}
+.round{width:min(68vw,42vh,300px);aspect-ratio:1;border-radius:50%;background:var(--main);color:#fff;font-size:24px;display:grid;place-items:center;transition:transform .1s}
+.round:active{transform:scale(.95)}
+.ring{padding:10px;border-radius:50%;background:conic-gradient(var(--main) calc(var(--p,0)*1turn),color-mix(in srgb,var(--main) 18%,transparent) 0)}
+.ring .round{border:8px solid var(--bg)}
+.round svg{width:38%;fill:currentColor}
+.rec{background:var(--rec)}
+.live{animation:pulse 1.4s infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 var(--rec)}100%{box-shadow:0 0 0 36px transparent}}
+@media (prefers-reduced-motion:reduce){.live{animation:none}}
+#time{font-size:44px;font-variant-numeric:tabular-nums}
+.link{background:none;color:var(--mute);padding:16px;min-height:56px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <div class="center" id="start">
+    <button class="round" id="record">Записать голос</button>
+  </div>
+  <div class="center" id="recording" hidden>
+    <div id="time">0:00</div>
+    <button class="round rec live" id="save">Сохранить</button>
+    <p>Идёт запись, говорите</p>
+  </div>
+  <div class="center" id="player" hidden>
+    <div class="ring" id="ring"><button class="round" id="play" aria-label="Слушать"></button></div>
+    <p id="length"></p>
+  </div>
+  <p id="message" role="status"></p>
+  <button class="link" id="again" hidden>Записать заново</button>
+  <button class="link" id="cancel" hidden>Отмена</button>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const PLAY = '<svg viewBox="0 0 24 24"><path d="M7 4l14 8-14 8z"/></svg>';
+const STOP = '<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>';
+const audio = new Audio();
+let recorder, stream, chunks, started, timer, duration = 0, hasSound = false, keep = false, busy = false;
+
+const fmt = s => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
+function show(screen) {
+  for (const id of ['start', 'recording', 'player']) $(id).hidden = id !== screen;
+  $('again').hidden = screen !== 'player';
+  $('cancel').hidden = screen !== 'recording';
+}
+
+// Запись хранится в браузере и не пропадает после перезагрузки
+function store(mode, action) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('voice-button', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('s');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const tx = open.result.transaction('s', mode);
+      const req = action(tx.objectStore('s'));
+      tx.oncomplete = () => { open.result.close(); resolve(req.result); };
+      tx.onerror = tx.onabort = () => { open.result.close(); reject(tx.error); };
+    };
+  });
+}
+
+function load(blob, seconds) {
+  if (audio.src) URL.revokeObjectURL(audio.src);
+  audio.src = URL.createObjectURL(blob);
+  duration = seconds;
+  hasSound = true;
+  $('length').textContent = fmt(Math.max(1, seconds));
+  reset();
+  show('player');
+}
+
+async function record() {
+  if (busy) return;
+  busy = true;
+  $('message').textContent = '';
+  audio.pause();
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    recorder = new MediaRecorder(stream);
+    chunks = [];
+    recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
+    recorder.onstop = finish;
+    recorder.start();
+    started = Date.now();
+    $('time').textContent = '0:00';
+    timer = setInterval(() => {
+      const s = (Date.now() - started) / 1000;
+      $('time').textContent = fmt(s);
+      if (s >= 300) stop(true);
+    }, 200);
+    show('recording');
+  } catch (e) {
+    stream?.getTracks().forEach(t => t.stop());
+    $('message').textContent = e.name === 'NotFoundError'
+      ? 'Микрофон не найден.'
+      : 'Нет доступа к микрофону. Разрешите его в настройках или откройте страницу в Safari или Chrome.';
+  }
+  busy = false;
+}
+
+function stop(save) {
+  if (!recorder || recorder.state === 'inactive') return;
+  keep = save;
+  duration = (Date.now() - started) / 1000;
+  clearInterval(timer);
+  recorder.stop();
+}
+
+async function finish() {
+  stream.getTracks().forEach(t => t.stop());
+  if (!keep || !chunks.length) {
+    show(hasSound ? 'player' : 'start');
+    return;
+  }
+  const blob = new Blob(chunks, { type: recorder.mimeType });
+  const seconds = duration;
+  load(blob, seconds);
+  try {
+    await store('readwrite', s => s.put({ blob, seconds }, 'last'));
+  } catch {
+    $('message').textContent = 'Запись работает, но исчезнет после закрытия страницы.';
+  }
+}
+
+function reset() {
+  $('play').innerHTML = PLAY;
+  $('play').setAttribute('aria-label', 'Слушать');
+  $('ring').style.setProperty('--p', 0);
+}
+function tick() {
+  if (audio.paused) return;
+  $('ring').style.setProperty('--p', Math.min(1, audio.currentTime / duration));
+  requestAnimationFrame(tick);
+}
+$('play').onclick = async () => {
+  if (!audio.paused) { audio.pause(); audio.currentTime = 0; return; }
+  try {
+    audio.currentTime = 0;
+    await audio.play();
+    $('play').innerHTML = STOP;
+    $('play').setAttribute('aria-label', 'Остановить');
+    tick();
+  } catch {
+    $('message').textContent = 'Не получилось воспроизвести. Запишите ещё раз.';
+  }
+};
+audio.onpause = audio.onended = reset;
+
+$('record').onclick = $('again').onclick = record;
+$('save').onclick = () => stop(true);
+$('cancel').onclick = () => stop(false);
+
+store('readonly', s => s.get('last')).then(r => r && !busy && $('recording').hidden && load(r.blob, r.seconds)).catch(() => {});
+</script>
+</body>
+</html>
