@@ -36,6 +36,14 @@ button:focus-visible{outline:4px solid var(--ink);outline-offset:4px}
 @media (prefers-reduced-motion:reduce){.live{animation:none}}
 #time{font-size:44px;font-variant-numeric:tabular-nums}
 .link{background:none;color:var(--mute);padding:16px;min-height:56px}
+#trim{align-self:stretch;align-items:stretch}
+#wave{display:flex;align-items:center;gap:2px;height:120px}
+#wave i{flex:1;min-height:3px;background:var(--main);border-radius:2px}
+#wave i.off{opacity:.25}
+label{text-align:left}
+input[type=range]{display:block;width:100%;height:44px;margin:0;accent-color:var(--main)}
+.wide{min-height:60px;border-radius:18px;background:var(--main);color:#fff}
+.wide.light{background:color-mix(in srgb,var(--main) 18%,transparent);color:var(--ink)}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -53,7 +61,16 @@ button:focus-visible{outline:4px solid var(--ink);outline-offset:4px}
     <div class="ring" id="ring"><button class="round" id="play" aria-label="Слушать"></button></div>
     <p id="length"></p>
   </div>
+  <div class="center" id="trim" hidden>
+    <div id="wave" aria-hidden="true"></div>
+    <label>Начало: <span id="fromText"></span><input type="range" id="from" min="0" step="0.1"></label>
+    <label>Конец: <span id="toText"></span><input type="range" id="to" min="0" step="0.1"></label>
+    <button class="wide light" id="preview">Прослушать отрывок</button>
+    <button class="wide" id="apply">Сохранить обрезку</button>
+    <button class="link" id="back">Отмена</button>
+  </div>
   <p id="message" role="status"></p>
+  <button class="link" id="cut" hidden>Подрезать</button>
   <button class="link" id="again" hidden>Записать заново</button>
   <button class="link" id="cancel" hidden>Отмена</button>
 </main>
@@ -66,8 +83,8 @@ let recorder, stream, chunks, started, timer, duration = 0, hasSound = false, ke
 
 const fmt = s => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
 function show(screen) {
-  for (const id of ['start', 'recording', 'player']) $(id).hidden = id !== screen;
-  $('again').hidden = screen !== 'player';
+  for (const id of ['start', 'recording', 'player', 'trim']) $(id).hidden = id !== screen;
+  $('again').hidden = $('cut').hidden = screen !== 'player';
   $('cancel').hidden = screen !== 'recording';
 }
 
@@ -139,11 +156,14 @@ async function finish() {
     show(hasSound ? 'player' : 'start');
     return;
   }
-  const blob = new Blob(chunks, { type: recorder.mimeType });
-  const seconds = duration;
-  load(blob, seconds);
+  original = { blob: new Blob(chunks, { type: recorder.mimeType }), seconds: duration };
+  load(original.blob, original.seconds);
+  await persist();
+}
+
+async function persist() {
   try {
-    await store('readwrite', s => s.put({ blob, seconds }, 'last'));
+    await store('readwrite', s => s.put(original, 'last'));
   } catch {
     $('message').textContent = 'Запись работает, но исчезнет после закрытия страницы.';
   }
@@ -177,7 +197,99 @@ $('record').onclick = $('again').onclick = record;
 $('save').onclick = () => stop(true);
 $('cancel').onclick = () => stop(false);
 
-store('readonly', s => s.get('last')).then(r => r && !busy && $('recording').hidden && load(r.blob, r.seconds)).catch(() => {});
+// Подрезка: оригинал не меняется, из него вырезается отрывок в WAV
+let original, buffer;
+const preview = new Audio();
+
+const decode = async blob => new OfflineAudioContext(1, 1, 44100).decodeAudioData(await blob.arrayBuffer());
+
+function slice(from, to) {
+  const rate = buffer.sampleRate;
+  const data = buffer.getChannelData(0).subarray(Math.floor(from * rate), Math.floor(to * rate));
+  const view = new DataView(new ArrayBuffer(44 + data.length * 2));
+  const text = (at, str) => [...str].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+  text(0, 'RIFF'); view.setUint32(4, 36 + data.length * 2, true); text(8, 'WAVEfmt ');
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  text(36, 'data'); view.setUint32(40, data.length * 2, true);
+  data.forEach((v, i) => view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, v)) * 32767, true));
+  return new Blob([view], { type: 'audio/wav' });
+}
+
+const range = () => [+$('from').value, +$('to').value];
+function stopPreview() {
+  preview.pause();
+  $('preview').textContent = 'Прослушать отрывок';
+}
+function draw() {
+  stopPreview();
+  const [from, to] = range();
+  $('fromText').textContent = from.toFixed(1) + ' с';
+  $('toText').textContent = to.toFixed(1) + ' с';
+  [...$('wave').children].forEach((bar, i, all) => {
+    const t = (i + .5) / all.length * buffer.duration;
+    bar.classList.toggle('off', t < from || t > to);
+  });
+}
+
+$('cut').onclick = async () => {
+  audio.pause();
+  $('message').textContent = '';
+  const rec = original;
+  try {
+    const decoded = await decode(rec.blob);
+    if (rec !== original || $('player').hidden) return;
+    buffer = decoded;
+  } catch {
+    $('message').textContent = 'Этот браузер не смог открыть запись для обрезки.';
+    return;
+  }
+  const data = buffer.getChannelData(0), size = Math.floor(data.length / 48);
+  const peaks = Array.from({ length: 48 }, (_, i) =>
+    data.subarray(i * size, (i + 1) * size).reduce((m, v) => Math.max(m, Math.abs(v)), 0));
+  const max = Math.max(...peaks, .01);
+  $('wave').innerHTML = peaks.map(p => `<i style="height:${p / max * 100}%"></i>`).join('');
+  $('from').max = $('to').max = buffer.duration.toFixed(1);
+  $('from').value = original.from ?? 0;
+  $('to').value = original.to ?? $('to').max;
+  show('trim');
+  draw();
+};
+
+// Между началом и концом всегда остаётся хотя бы полсекунды
+$('from').oninput = () => { $('from').value = Math.max(0, Math.min($('from').value, $('to').value - .5)); draw(); };
+$('to').oninput = () => { $('to').value = Math.max($('to').value, +$('from').value + .5); draw(); };
+
+$('preview').onclick = () => {
+  if (!preview.paused) return stopPreview();
+  if (preview.src) URL.revokeObjectURL(preview.src);
+  preview.src = URL.createObjectURL(slice(...range()));
+  preview.play().then(() => $('preview').textContent = 'Остановить').catch(() => {});
+};
+preview.onended = stopPreview;
+
+$('back').onclick = () => { stopPreview(); show('player'); };
+$('apply').onclick = async () => {
+  stopPreview();
+  const [from, to] = range();
+  Object.assign(original, { from, to });
+  load(slice(from, to), to - from);
+  await persist();
+};
+
+store('readonly', s => s.get('last')).then(async r => {
+  if (!r) return;
+  let sound = r.blob, seconds = r.seconds;
+  if (r.to !== undefined) {
+    buffer = await decode(r.blob);
+    sound = slice(r.from, r.to);
+    seconds = r.to - r.from;
+  }
+  if (busy || hasSound) return;
+  original = r;
+  load(sound, seconds);
+}).catch(() => {});
 </script>
 </body>
 </html>
